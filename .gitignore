@@ -1,0 +1,16 @@
+# Virtual environment
+venv/
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Generated app bundle (rebuild with build_app.sh)
+Job Timer.app/
+
+# Logs
+launch.log
