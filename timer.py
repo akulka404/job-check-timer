@@ -87,12 +87,22 @@ class TimerRing(QWidget):
         self.setFixedSize(180, 180)
         self.progress  = 1.0
         self.time_text = "10:00"
-        self.glow_opacity = 0.0  # for soft glow animation
+        self.ring_color_start = C.RING_START
+        self.ring_color_mid   = C.RING_MID
+        self.ring_color_end   = C.RING_END
+        self.glow_color       = C.RING_START
 
     def set_progress(self, progress, time_text):
         self.progress  = progress
         self.time_text = time_text
         self.update()
+
+    def set_ring_colors(self, start, mid, end, glow=None):
+        """Override ring colors (e.g. amber for idle mode)."""
+        self.ring_color_start = start
+        self.ring_color_mid   = mid
+        self.ring_color_end   = end
+        self.glow_color       = glow or start
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -105,7 +115,7 @@ class TimerRing(QWidget):
         # ── Soft inner glow (ambient lamp effect) ────────────────────────
         if self.progress > 0.001:
             glow = QRadialGradient(cx, cy, r + 20)
-            gc = QColor(C.RING_START)
+            gc = QColor(self.glow_color)
             gc.setAlpha(int(25 + 20 * self.progress))
             glow.setColorAt(0.0, gc)
             glow.setColorAt(0.6, QColor(0, 0, 0, 0))
@@ -123,9 +133,9 @@ class TimerRing(QWidget):
         if self.progress > 0.001:
             extent = self.progress * 360.0
             grad = QConicalGradient(cx, cy, 90)
-            grad.setColorAt(0.0, C.RING_START)
-            grad.setColorAt(0.4, C.RING_MID)
-            grad.setColorAt(1.0, C.RING_END)
+            grad.setColorAt(0.0, self.ring_color_start)
+            grad.setColorAt(0.4, self.ring_color_mid)
+            grad.setColorAt(1.0, self.ring_color_end)
             p.setPen(QPen(QBrush(grad), pen_w, Qt.SolidLine, Qt.RoundCap))
             p.drawArc(QRectF(cx - r, cy - r, r * 2, r * 2),
                       int(90 * 16), int(extent * 16))
@@ -281,6 +291,8 @@ class JobTimerWidget(QWidget):
         self.is_locked   = False
         self.is_on_top   = True
         self.is_mini     = False
+        self.is_idle     = False
+        self.idle_elapsed = 0          # seconds spent idle (counts up)
         self._drag_pos   = None
         self._pulse_on   = False
 
@@ -296,6 +308,10 @@ class JobTimerWidget(QWidget):
         self.tick_timer = QTimer(self)
         self.tick_timer.setInterval(1000)
         self.tick_timer.timeout.connect(self._tick)
+
+        self.idle_timer = QTimer(self)
+        self.idle_timer.setInterval(1000)
+        self.idle_timer.timeout.connect(self._idle_tick)
 
         self.pulse_timer = QTimer(self)
         self.pulse_timer.setInterval(800)
@@ -380,12 +396,17 @@ class JobTimerWidget(QWidget):
 
         # ── Buttons ──────────────────────────────────────────────────
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row.setSpacing(6)
 
         self.start_btn = SoftButton("START", accent=True)
         self.start_btn.setFixedHeight(34)
         self.start_btn.callback = self._toggle_timer
         btn_row.addWidget(self.start_btn)
+
+        self.idle_btn = SoftButton("IDLE", accent=False)
+        self.idle_btn.setFixedHeight(34)
+        self.idle_btn.callback = self._toggle_idle
+        btn_row.addWidget(self.idle_btn)
 
         self.reset_btn = SoftButton("RESET", accent=False)
         self.reset_btn.setFixedHeight(34)
@@ -526,6 +547,8 @@ class JobTimerWidget(QWidget):
     # ─── TIMER LOGIC ────────────────────────────────────────────────────
 
     def _toggle_timer(self):
+        if self.is_idle:
+            return  # ignore start/pause while idle
         if self.remaining == 0:
             self.remaining = TIMER_SECONDS
             self.pulse_timer.stop()
@@ -558,7 +581,98 @@ class JobTimerWidget(QWidget):
         self._set_expanded_style()
         self.remaining = TIMER_SECONDS
         self.start_btn.set_state("START", bg=C.ACCENT_DIM)
+        # Also exit idle if active
+        if self.is_idle:
+            self.is_idle = False
+            self.idle_elapsed = 0
+            self.idle_timer.stop()
+            self.idle_btn.set_state("IDLE", bg=C.SURFACE)
+            self.timer_ring.set_ring_colors(C.RING_START, C.RING_MID, C.RING_END)
         self._update_display()
+
+    # ─── IDLE MODE ─────────────────────────────────────────────────────
+
+    def _toggle_idle(self):
+        """Enter or exit idle mode.
+        Enter: pauses the countdown, starts counting up from 0 (amber ring).
+        Exit:  shows how long you were away, tells you to catch up, resets countdown."""
+        if self.is_idle:
+            self._exit_idle()
+        else:
+            self._enter_idle()
+
+    def _enter_idle(self):
+        # Stop any running countdown
+        self.is_running = False
+        self.is_paused  = False
+        self.tick_timer.stop()
+        self.pulse_timer.stop()
+        self._set_expanded_style()
+
+        # Switch to idle state
+        self.is_idle = True
+        self.idle_elapsed = 0
+
+        # Visual: amber ring, update buttons
+        self.timer_ring.set_ring_colors(C.AMBER, C.GOLD, C.AMBER, glow=C.AMBER)
+        self.idle_btn.set_state("BACK", bg=C.AMBER)
+        self.start_btn.set_state("IDLE", bg=C.SURFACE)
+        self.msg_label.setText("Taking a break…")
+
+        # Start counting up
+        self.idle_timer.start()
+        self._update_idle_display()
+
+    def _exit_idle(self):
+        self.idle_timer.stop()
+        self.is_idle = False
+
+        # Calculate how long they were away
+        idle_mins = self.idle_elapsed // 60
+        idle_secs = self.idle_elapsed % 60
+        missed = self.idle_elapsed // TIMER_SECONDS  # how many 10-min cycles they missed
+
+        # Restore normal ring colors
+        self.timer_ring.set_ring_colors(C.RING_START, C.RING_MID, C.RING_END)
+        self.idle_btn.set_state("IDLE", bg=C.SURFACE)
+
+        # Show how long they were idle
+        if idle_mins > 0:
+            away_str = f"Away for {idle_mins}m {idle_secs}s"
+        else:
+            away_str = f"Away for {idle_secs}s"
+        if missed > 0:
+            away_str += f" — {missed} search{'es' if missed != 1 else ''} to catch up!"
+        self.msg_label.setText(away_str)
+
+        # Reset countdown and get ready
+        self.idle_elapsed = 0
+        self.remaining = TIMER_SECONDS
+        self.start_btn.set_state("START", bg=C.ACCENT_DIM)
+        self._update_display()
+
+    def _idle_tick(self):
+        """Count up every second while idle."""
+        self.idle_elapsed += 1
+        self._update_idle_display()
+        if self.is_mini:
+            self._update_mini_idle()
+
+    def _update_idle_display(self):
+        """Show elapsed idle time counting up, with amber ring filling over 10-min cycles."""
+        mins = self.idle_elapsed // 60
+        secs = self.idle_elapsed % 60
+        time_str = f"{mins:02d}:{secs:02d}"
+        # Ring fills up over each 10-min cycle (resets visually each cycle)
+        progress = (self.idle_elapsed % TIMER_SECONDS) / TIMER_SECONDS
+        self.timer_ring.set_progress(progress, time_str)
+
+    def _update_mini_idle(self):
+        """Mini ring display during idle."""
+        mins = self.idle_elapsed // 60
+        txt = f"{mins}m" if mins > 0 else f"{self.idle_elapsed}s"
+        progress = (self.idle_elapsed % TIMER_SECONDS) / TIMER_SECONDS
+        self.mini_ring.set_state(progress, txt)
 
     def _tick(self):
         self.remaining -= 1
